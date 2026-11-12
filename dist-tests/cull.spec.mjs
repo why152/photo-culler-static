@@ -1272,29 +1272,21 @@ test("simple workflow keeps one next step, optional tools and protected reaccept
   await expect(page.locator("nav")).not.toBeVisible();
   await expect(page.locator("#stats")).not.toBeVisible();
   await expect(page.locator("#app-header #choose")).toBeVisible();
-  await page.getByRole("button", { name: "全部照片", exact: true }).click();
+  await page.getByRole("button", { name: /^全部照片/ }).click();
   await expect(page.locator(".card")).toHaveCount(4);
   await page.getByRole("button", { name: "展开 4 张", exact: true }).click();
   await expect(page.locator(".card")).toHaveCount(7);
-  await page.getByRole("button", { name: "全部照片", exact: true }).click();
+  await page.getByRole("button", { name: /^全部照片/ }).click();
   await page.locator(".card img").first().click();
   await expect(page.locator("#compare")).toBeVisible();
   await expect(page.locator("#viewer-next")).toBeVisible();
-  await page.locator("#viewer-select").click();
-  await expect(page.locator("#viewer-select")).toHaveAttribute(
-    "aria-pressed",
-    "false",
-  );
-  await page.locator("#viewer-select").click();
-  await expect(page.locator("#viewer-select")).toHaveAttribute(
-    "aria-pressed",
-    "true",
-  );
-  await expect(page.locator("#viewer-decision")).toHaveText("手动");
-  await page.locator("#viewer-next").click();
+  await page.getByRole("button", {name:"留这张", exact:true}).click();
   await expect(page.locator("#compare img")).toHaveAttribute("alt", "B");
+  await expect(page.locator("#viewer-feedback")).toContainText("已保留");
+  await page.getByRole("button", {name:"不留", exact:true}).click();
+  await expect(page.locator("#compare img")).toHaveAttribute("alt", "C");
   await page.locator("#viewer-prev").click();
-  await expect(page.locator("#compare img")).toHaveAttribute("alt", "A");
+  await expect(page.locator("#viewer-decision")).toHaveText("手动 · 未选");
   await page.keyboard.press("Escape");
   await page.screenshot({
     path: "output/simple-workflow/results.png",
@@ -1487,6 +1479,10 @@ test("fresh automatic workflow shows expandable groups and organizes all choices
     fullPage: true,
   });
   await page.locator("#accept").click();
+  await expect(page.locator("#output-layout")).toHaveValue("keepers");
+  await expect(page.locator("#organization-total")).toContainText("1 组照片 · 1 个文件");
+  await page.locator("#output-layout").selectOption("binary");
+  await page.getByRole("button", {name:"确认当前选择"}).click();
   await expect(page.locator("#plan")).toContainText(
     "已选 1 · 未选 6",
   );
@@ -1666,34 +1662,24 @@ test("photo-first stack expands without choosing, keyboard toggles retain focus 
     fullPage: true,
   });
   await a.getByRole("button", { name: "查看 A", exact: true }).click();
-  await expect(page.locator("#viewer-select")).toHaveAttribute(
-    "aria-pressed",
-    "true",
-  );
-  await expect(page.locator("#viewer-keep")).not.toBeVisible();
-  await expect(page.locator("#viewer-exclude")).not.toBeVisible();
-  await page.locator("#viewer-select").focus();
+  await expect(page.locator("#viewer-decision")).toHaveText("自动 · 已选");
+  await page.locator("#viewer-exclude").focus();
   await page.keyboard.press("Space");
-  await expect(page.locator("#viewer-select")).toHaveAttribute(
-    "aria-pressed",
-    "false",
-  );
-  await expect(page.locator("#viewer-decision")).toHaveText("手动");
-  await page.keyboard.press("Space");
-  await expect(page.locator("#viewer-select")).toHaveAttribute(
-    "aria-pressed",
-    "true",
-  );
+  await expect(page.locator("#compare img")).toHaveAttribute("alt", "B");
+  await page.locator("#viewer-prev").click();
+  await expect(page.locator("#viewer-decision")).toHaveText("手动 · 未选");
+  await page.locator("#viewer-keep").click();
+  await expect(page.locator("#compare img")).toHaveAttribute("alt", "B");
+  await page.locator("#viewer-prev").click();
+  await expect(page.locator("#viewer-decision")).toHaveText("手动 · 已选");
   await page.keyboard.press("Escape");
   await page.getByRole("button", { name: "收起这组", exact: true }).click();
   await expect(
     page.getByRole("button", { name: "展开 4 张", exact: true }),
   ).toBeFocused();
   await page.locator("#accept").click();
-  await expect(page.locator("#organization-preview")).toBeVisible();
-  await expect(
-    page.locator("#organization-preview [role=listitem]"),
-  ).toHaveCount(2);
+  await expect(page.locator("#output-layout")).toHaveValue("keepers");
+  await expect(page.locator("#organization-total")).toContainText("1 组照片 · 3 个文件");
   await expect(page.locator("#plan")).not.toBeVisible();
   await expect(page.locator("#organization-note")).toContainText("原件保留");
   await page.screenshot({
@@ -1913,9 +1899,12 @@ test("2000-photo continuous review reuses verified beta.5 evidence, scrolls both
   await expect(page.locator("#acceptance-status-export")).toContainText(
     "已采纳",
   );
+  await page.locator("#output-layout").selectOption("binary");
+  await page.getByRole("button", {name:"接受当前输出计划", exact:true}).click();
   await expect(page.locator("#organization-total")).toContainText(
     "2002 个文件",
   );
+  await expect(page.locator("#acceptance-status-export")).toContainText("已采纳：2000");
   const saved = await readStudySession(page);
   expect(saved.acceptedPlan.plan.groupCount).toBe(2000);
   expect(saved.acceptedPlan.plan.fileCount).toBe(2002);
@@ -1967,15 +1956,15 @@ test("quantity preserves manual choices, keyboard saves then advances, Shift ran
   await card(0).getByRole("button",{name:"查看 Range0",exact:true}).click();
   await expect(page.locator("#viewer-shortcuts")).toContainText("1 精选");
   await page.keyboard.press("2");
-  await expect(page.locator("#viewer-select")).toHaveAttribute("data-photo-select","group:Range1");
+  await expect(page.locator("#viewer-decision")).toHaveAttribute("data-group-id","group:Range1");
   await expect(page.locator("#viewer-feedback")).toHaveText("已保留 · 下一张");
   await expect(card(0)).toHaveAttribute("data-origin","manual");
   await page.keyboard.press("x");
-  await expect(page.locator("#viewer-select")).toHaveAttribute("data-photo-select","group:Range2");
+  await expect(page.locator("#viewer-decision")).toHaveAttribute("data-group-id","group:Range2");
   await expect(page.locator("#viewer-feedback")).toHaveText("已不选 · 下一张");
   await expect(card(1).locator(".photo-select")).toHaveAttribute("aria-pressed","false");
   await page.keyboard.press("1");
-  await expect(page.locator("#viewer-select")).toHaveAttribute("data-photo-select","group:Range3");
+  await expect(page.locator("#viewer-decision")).toHaveAttribute("data-group-id","group:Range3");
   await page.keyboard.press("Escape");
   await page.reload();await page.locator("#sessions button").first().click();
   await expect(page.locator("#global")).toContainText("本地分析完成");
@@ -1991,8 +1980,8 @@ test("quantity preserves manual choices, keyboard saves then advances, Shift ran
   });
   await page.keyboard.press("x");
   await expect(page.locator("#feedback")).toContainText("无法保存决定");
-  await expect(page.locator("#viewer-select")).toHaveAttribute("data-photo-select","group:Range6");
-  await expect(page.locator("#viewer-select")).toHaveAttribute("aria-pressed","true");
+  await expect(page.locator("#viewer-decision")).toHaveAttribute("data-group-id","group:Range6");
+  await expect(page.locator("#viewer-decision")).toHaveAttribute("data-selected","true");
 });
 
 test("old review-later and three-folder preferences become unchecked two-state choices without losing labels", async ({ page }) => {
@@ -2010,12 +1999,12 @@ test("old review-later and three-folder preferences become unchecked two-state c
   });
   await page.reload();await page.locator("#sessions button").first().click();
   await expect(page.locator("#global")).toContainText("本地分析完成");
-  await expect(page.locator("#gallery-summary")).toContainText("未选");
+  await expect(page.locator("#gallery-filters")).toContainText("未选");
   await expect(page.locator("#gallery-summary")).not.toContainText("待复核");
   const a=page.locator('.card[data-group-id="group:A"]');
   // Its former pending label is not an automatic selection, nor discarded.
   const before=await readStudySession(page);expect(before.human["group:A"].decision).toBe("review_later");
-  expect(before.preferences.outputLayout).toBe("binary");
+  expect(before.preferences.outputLayout).toBe("keepers");
   await expect(page.locator("#include-protected")).not.toBeChecked();
   await expect(page.getByRole("button",{name:"稍后复核",exact:true})).toHaveCount(0);
   await page.locator('[data-gallery-filter="shortlist"]').click();
@@ -2027,14 +2016,173 @@ test("old review-later and three-folder preferences become unchecked two-state c
   await expect(a.locator(".photo-select")).toHaveAttribute("aria-pressed","false");
   await a.getByRole("button", { name: "查看 A", exact: true }).click();
   await page.keyboard.press("3");
-  await expect(page.locator("#viewer-select")).toHaveAttribute("data-photo-select", "group:A");
-  await expect(page.locator("#viewer-select")).toHaveAttribute("aria-pressed", "false");
+  await expect(page.locator("#viewer-decision")).toHaveAttribute("data-group-id", "group:A");
+  await expect(page.locator("#viewer-decision")).toHaveAttribute("data-selected", "false");
   await page.keyboard.press("Escape");
   await a.locator(".photo-select").click();
   await expect(a.locator(".photo-select")).toHaveAttribute("aria-pressed","true");
   await page.locator("#accept").click();
+  await expect(page.locator("#output-layout")).toHaveValue("keepers");
+  await page.locator("#output-layout").selectOption("binary");
   await expect(page.locator("#organization-preview [role=listitem]")).toHaveCount(2);
   await expect(page.locator("#organization-preview")).toContainText("已选");
   await expect(page.locator("#organization-preview")).toContainText("未选");
   await expect(page.locator("#organization-preview")).not.toContainText("待复核");
+});
+
+
+test("default export copies only the selected group and its companions", async ({ page }) => {
+  await page.goto("./");
+  await fixture(page, { legacy: false });
+  await page.locator("#choose").click();
+  await expect(page.locator("#global")).toContainText("本地分析完成");
+  await page.getByRole("button", {name: /^未选 6$/}).click();
+  await expect(page.locator(".card[data-decision=include]")).toHaveCount(0);
+  await expect(page.locator(".card").first()).toHaveAttribute("data-decision", "suppress");
+  await page.getByRole("button", {name: /^已选 1$/}).click();
+  await expect(page.locator(".card")).toHaveCount(1);
+  await page.locator("#accept").click();
+  await expect(page.locator("#output-layout")).toHaveValue("keepers");
+  await expect(page.locator("#organization-total")).toContainText("1 组照片 · 3 个文件");
+  await page.locator("#target").click();
+  await expect(page.locator("#confirm-text")).toContainText("共 3 个文件");
+  await page.locator("#confirm-copy").click();
+  await expect(page.locator("#feedback")).toContainText("已复制并校验 3");
+  const files = await page.evaluate(async () => {
+    const [output] = await Array.fromAsync(window.__target.values());
+    const keepers = await output.getDirectoryHandle("Keepers");
+    return {
+      folders: (await Array.fromAsync(output.keys())).sort(),
+      names: (await Array.fromAsync(keepers.keys())).sort(),
+    };
+  });
+  expect(files).toEqual({folders:["Keepers", "Reports"], names:["A.jpg", "A.rw2", "A.xmp"]});
+});
+
+test("first preview can be kept while later analysis is paused and stays in the viewer", async ({page}) => {
+  await page.goto("./");
+  await fixture(page, {legacy:false});
+  await page.evaluate(() => {
+    const send = Worker.prototype.postMessage;
+    Worker.prototype.postMessage = function(message, ...args) {
+      if (message.protocol === "cull-v2" && message.id === "group:B") {
+        window.releaseSecond = () => send.call(this, message, ...args);
+        return;
+      }
+      return send.call(this, message, ...args);
+    };
+  });
+  await page.locator("#choose").click();
+  const first = page.locator('.card[data-group-id="group:A"]');
+  await first.getByRole("button", {name:"查看 A", exact:true}).click();
+  await expect(page.locator("#accept")).toBeDisabled();
+  await page.locator("#viewer-keep").click();
+  await expect(page.locator("#viewer-decision")).toHaveText("手动 · 已选");
+  await expect.poll(() => page.evaluate(() => typeof window.releaseSecond)).toBe("function");
+  await page.evaluate(() => window.releaseSecond());
+  await expect(page.locator("#global")).toContainText("本地分析完成");
+  await expect(page.locator("#compare img")).toHaveAttribute("alt","A");
+  await page.locator("#viewer-next").click();
+  await expect(page.locator("#compare img")).toHaveAttribute("alt","B");
+  await page.keyboard.press("Escape");
+  await expect(first).toHaveAttribute("data-origin","manual");
+});
+
+test("burst compare pins its reference, replaces or keeps both, and undoes the pair", async ({page}) => {
+  await page.goto("./");
+  await fixture(page, {legacy:false});
+  await page.locator("#choose").click();
+  await expect(page.locator("#global")).toContainText("本地分析完成");
+  await page.getByRole("button", {name:"展开 4 张",exact:true}).click();
+  const open = page.locator(".batch-bar").getByRole("button", {name:"同组对比"});
+  await open.click();
+  const photos = page.locator("#compare-images img");
+  const reference = await photos.first().getAttribute("alt");
+  await page.keyboard.press("ArrowRight");
+  await expect(photos.first()).toHaveAttribute("alt",reference);
+  await expect(photos.nth(1)).toHaveAttribute("alt","C");
+  await page.locator("#burst-swap").click();
+  await expect(page.locator("#compare")).not.toBeVisible();
+  const card = id => page.locator('.card[data-group-id="group:'+id+'"]');
+  await expect(card("A")).toHaveAttribute("data-decision","suppress");
+  await expect(card("C")).toHaveAttribute("data-decision","include");
+  await page.keyboard.press("u");
+  await expect(card("A")).toHaveAttribute("data-decision","include");
+  await expect(card("C")).toHaveAttribute("data-decision","suppress");
+  await open.click();
+  await page.locator("#burst-both").click();
+  await expect(page.locator("#compare")).not.toBeVisible();
+  await expect(card("A")).toHaveAttribute("data-decision","include");
+  await expect(card("B")).toHaveAttribute("data-decision","include");
+});
+
+test("same destination adds only new selections and preserves previous photos and reports", async ({page}) => {
+  await page.goto("./");
+  await fixture(page, {legacy:false});
+  await page.locator("#choose").click();
+  await expect(page.locator("#global")).toContainText("本地分析完成");
+  await page.locator("#accept").click();
+  await page.locator("#target").click();
+  await page.locator("#confirm-copy").click();
+  await expect(page.locator("#feedback")).toContainText("已复制并校验 3");
+  const snapshot = () => page.evaluate(async () => {
+    const root = await navigator.storage.getDirectory();
+    const outputs = await Array.fromAsync((await root.getDirectoryHandle("exports")).values());
+    const output = outputs[0];
+    const keepers = await output.getDirectoryHandle("Keepers");
+    const reports = await output.getDirectoryHandle("Reports");
+    const manifest = await (await reports.getFileHandle("manifest.json")).getFile();
+    return {names:(await Array.fromAsync(keepers.keys())).sort(), outputs: outputs.length,
+      manifest:await manifest.text(), reports:await Array.fromAsync(reports.keys())};
+  });
+  const initial = await snapshot();
+  await page.locator("#gallery-back").click();
+  await page.getByRole("button",{name:"展开 4 张",exact:true}).click();
+  for (const id of ["B","A"]) {
+    const control = page.locator('.card[data-group-id="group:'+id+'"] .photo-select');
+    await control.click();
+    await expect(control).toHaveAttribute("aria-pressed",String(id === "B"));
+  }
+  await page.locator("#accept").click();
+  await page.locator("#target").click();
+  await expect(page.locator("#confirm-text")).toContainText("本次补复制 1 组（1 个文件");
+  await page.locator("#confirm-cancel").click();
+  expect(await snapshot()).toEqual(initial);
+  await page.locator("#add-to-output").click();
+  await page.evaluate(() => {
+    const get = FileSystemDirectoryHandle.prototype.getFileHandle;
+    FileSystemDirectoryHandle.prototype.getFileHandle = function(name, options) {
+      if (name === "B.jpg" && options?.create)
+        throw new DOMException("simulated interruption", "QuotaExceededError");
+      return get.call(this, name, options);
+    };
+  });
+  await page.locator("#confirm-copy").click();
+  await expect(page.locator("#feedback")).toContainText("导出未完成");
+  await page.reload();
+  await page.locator("#sessions button").first().click();
+  await expect(page.locator("#global")).toContainText("本地分析完成");
+  await page.locator("#accept").click();
+  await page.getByRole("button", {name:"继续上次中断导出"}).click();
+  await page.locator("#confirm-copy").click();
+  await expect(page.locator("#feedback")).toContainText("已复制并校验 1");
+  const final = await snapshot();
+  expect(final.outputs).toBe(1);
+  expect(final.manifest).toBe(initial.manifest);
+  expect(final.names).toEqual(["A.jpg","A.rw2","A.xmp","B.jpg"]);
+  expect(final.reports.filter(name=>name.startsWith("Addition_"))).toHaveLength(1);
+  await page.reload();
+  await page.locator("#sessions button").first().click();
+  await expect(page.locator("#global")).toContainText("本地分析完成");
+  await page.locator("#accept").click();
+  await page.locator("#add-to-output").click();
+  await expect(page.locator("#feedback")).toContainText("无需补复制");
+  await page.evaluate(async () => {
+    const target = await (await navigator.storage.getDirectory()).getDirectoryHandle("exports");
+    const [output] = await Array.fromAsync(target.values());
+    const file = await (await output.getDirectoryHandle("Keepers")).getFileHandle("B.jpg");
+    const w = await file.createWritable(); await w.write("conflict"); await w.close();
+  });
+  await page.locator("#add-to-output").click();
+  await expect(page.locator("#feedback")).toContainText("同名内容冲突");
 });

@@ -19,6 +19,7 @@ import {
   createOutput,
   resumePlan,
   copyPlan,
+  additionalFiles,
   assertIndependent,
 } from "./modules/cull-export.js";
 import {
@@ -52,7 +53,7 @@ function syncGalleryShell() {
   if (compact && reviewing) $("gallery-actions").prepend($("choose"));
   else $("choose-home").after($("choose"));
   $("choose").textContent = reviewing ? "选择其他文件夹" : "选择照片文件夹";
-  $("global").hidden = compact && !reviewing && $("cancel").hidden;
+  $("global").hidden = compact && $("cancel").hidden;
 }
 function renderTools() {
   document.body.dataset.tools = moreTools ? "advanced" : "simple";
@@ -90,11 +91,14 @@ let root = null,
 let controller = null,
   worker = null,
   busy = false,
+  analyzing = false,
   paused = false,
   saveQueue = Promise.resolve(),
   persistenceError = null;
 let savePending = 0;
 let resumeRequested = false;
+let addition = null;
+let reuseTarget = false;
 let target = null,
   output = null,
   plan = null,
@@ -111,6 +115,12 @@ let decisionHistory = new ReviewDecisionHistory();
 const chosen = new Set(),
   gridPreviews = new PreviewUrlPool(),
   comparisonUrls = new Set();
+function fileSize(bytes) {
+  if (bytes < 1024) return bytes + " B";
+  if (bytes < 1024 ** 2) return (bytes / 1024).toFixed(1) + " KB";
+  if (bytes < 1024 ** 3) return (bytes / 1024 ** 2).toFixed(1) + " MB";
+  return (bytes / 1024 ** 3).toFixed(2) + " GB";
+}
 const message = (text) => {
   $("feedback").textContent = text;
 };
@@ -141,9 +151,10 @@ function setBusy(value) {
   $("portrait-keep").disabled = value;
   $("recommendation-quantity").disabled = value;
   updateSelectionControls();
+  updateViewerActions();
   $("output-layout").disabled = value;
   $("include-protected").disabled = value;
-  $("target").disabled = value;
+  $("target").disabled = value || !plan?.fileCount;
   $("copy").disabled = value || !target || !groups.length || !!persistenceError;
   document
     .querySelectorAll("#sessions button")
@@ -152,9 +163,12 @@ function setBusy(value) {
 function release() {
   gridPreviews.clear();
 }
-function releaseComparison() {
-  for (const value of comparisonUrls) URL.revokeObjectURL(value);
-  comparisonUrls.clear();
+function releaseComparison(retainedUrl) {
+  for (const value of comparisonUrls) {
+    if (value === retainedUrl) continue;
+    URL.revokeObjectURL(value);
+    comparisonUrls.delete(value);
+  }
 }
 function url(blob) {
   const result = URL.createObjectURL(blob);
@@ -162,6 +176,7 @@ function url(blob) {
   return result;
 }
 function save() {
+  const directory = root;
   const patch = structuredClone({
     human,
     preferences: {
@@ -171,6 +186,7 @@ function save() {
       portrait: $("portrait").checked,
       portraitKeep: Number($("portrait-keep").value),
       outputLayout: $("output-layout").value,
+      explicitFullCopy: $("output-layout").value === "binary",
     },
     algorithmVersion: ALGORITHM_VERSION,
     acceptedPlan: accepted,
@@ -182,7 +198,7 @@ function save() {
   });
   const promise = saveQueue
     .catch(() => {})
-    .then(() => store.saveSession(root, patch));
+    .then(() => store.saveSession(directory, patch));
   savePending++;
   void promise
     .finally(() => {
@@ -229,7 +245,7 @@ async function permission(directory) {
   )
     throw new Error("读取权限被拒绝；请重新选择源目录。");
 }
-function runWorker(group, signal, thumbnail = null) {
+function runWorker(group, signal, thumbnail = null, onPreview) {
   return new Promise((resolve, reject) => {
     const abort = () => {
       worker?.terminate();
@@ -240,6 +256,11 @@ function runWorker(group, signal, thumbnail = null) {
     const clean = () => signal.removeEventListener("abort", abort);
     worker.onmessage = ({ data }) => {
       if (data.id !== group.id) return;
+      if (data.preview) {
+        group.analysis = { thumbnail: data.preview };
+        onPreview?.();
+        return;
+      }
       clean();
       if (data.error) reject(new Error(data.error));
       else resolve(data);
@@ -257,6 +278,7 @@ function runWorker(group, signal, thumbnail = null) {
           file,
           portrait: $("portrait").checked,
           sceneOnly: Boolean(thumbnail),
+          wantPreview: Boolean(onPreview),
         });
       })
       .catch((e) => {
@@ -273,7 +295,7 @@ async function waitPause(signal) {
   checkAbort(signal);
 }
 async function open(directory) {
-  if (busy) return;
+  if ((busy && !analyzing) || pendingDecisions.size) return;
   setBusy(true);
   try {
     await effortController?.pauseForContextChange();
@@ -288,6 +310,8 @@ async function open(directory) {
     resetReviewScroll = true;
     target = null;
     output = null;
+    addition = null;
+    reuseTarget = false;
     chosen.clear();
     portraitScope = null;
     expandedBatches.clear();
@@ -299,7 +323,10 @@ async function open(directory) {
     accepted = session.acceptedPlan ?? null;
     $("include-protected").checked = false;
     $("portrait").checked = true;
-    $("output-layout").value = session.preferences?.outputLayout === "keepers" ? "keepers" : "binary";
+    $("output-layout").value =
+      session.preferences?.explicitFullCopy && session.preferences.outputLayout === "binary"
+        ? "binary" : "keepers";
+    $("target-name").textContent = "尚未选择保存位置。";
     $("portrait-keep").value = String(session.preferences?.portraitKeep ?? 1);
     $("portrait-budget").hidden = true;
     $("mode").value = "burst";
@@ -338,6 +365,13 @@ async function open(directory) {
       message("分析缓存不可用，继续本地重新计算。");
     }
     let done = 0;
+    let lastPreview = -Infinity;
+    analyzing = true;
+    const showPreview = () => {
+      if (performance.now() - lastPreview < 200) return;
+      lastPreview = performance.now();
+      render();
+    };
     show("results");
     for (const group of groups) {
       await waitPause(signal);
@@ -380,6 +414,7 @@ async function open(directory) {
                 cached.analysis?.portrait?.version === PORTRAIT_VERSION));
           if (verified) {
             Object.assign(group, cached);
+            if (group.analysis?.thumbnail) showPreview();
             if (group.analysis?.thumbnail && group.analysis.scene?.version !== SCENE_VERSION) {
               const result = await runWorker(group, signal, group.analysis.thumbnail);
               group.analysis.scene = result.scene;
@@ -390,7 +425,7 @@ async function open(directory) {
             }); } catch { /* Advisory cache. */ }
           }
           else {
-            const result = await runWorker(group, signal);
+            const result = await runWorker(group, signal, null, showPreview);
             Object.assign(group, result);
             try {
               await cache?.saveAnalysis(key, {
@@ -451,9 +486,10 @@ async function open(directory) {
     worker = null;
     paused = false;
     $("pause").textContent = "暂停";
+    analyzing = false;
     setBusy(false);
     effortController?.contextReady();
-    renderPlan();
+    render();
     void sessions();
   }
 }
@@ -484,11 +520,14 @@ $("recommendation-quantity").oninput = async () => {
   syncQuantity();
   recompute();
 };
+function reviewLocked(group) {
+  return busy && !(analyzing && group?.analysis?.thumbnail);
+}
 function state(group) {
   return selectionState(human[group.id], recommendations[group.id]);
 }
 async function decide(group, decision, favorite = false) {
-  if (busy || rangePending || pendingDecisions.has(group)) return;
+  if (reviewLocked(group) || rangePending || pendingDecisions.has(group)) return;
   pendingDecisions.add(group);
   updateSelectionControls();
   const decisionSession = session?.id;
@@ -499,7 +538,7 @@ async function decide(group, decision, favorite = false) {
     const sourceSHA = group.source
       ? await digest(await group.source.handle.getFile())
       : null;
-    if (session?.id !== decisionSession || groups !== decisionContext || busy)
+    if (session?.id !== decisionSession || groups !== decisionContext || reviewLocked(group))
       return message("目录已改变，请在当前目录重新作决定。");
     const nextDecision = {
       decision: favorite ? "keep" : decision,
@@ -530,7 +569,7 @@ async function decide(group, decision, favorite = false) {
   }
 }
 async function selectThumbnail(group, event) {
-  if (busy || rangePending || pendingDecisions.size) return;
+  if (reviewLocked(group) || rangePending || pendingDecisions.size) return;
   const rows = reviewSnapshot?.rows ?? [];
   const start = rows.findIndex(row => row.group.id === rangeAnchor);
   const end = rows.findIndex(row => row.group === group);
@@ -541,6 +580,11 @@ async function selectThumbnail(group, event) {
   }
   const selected = state(group) !== "include";
   const targets = rows.slice(Math.min(start, end), Math.max(start, end) + 1).map(row => row.group);
+  await applyGroupChoices(targets.map(g => [g, selected]));
+}
+async function applyGroupChoices(choices) {
+  const targets = choices.map(([g]) => g);
+  if (pendingDecisions.size || targets.some(reviewLocked)) return false;
   const context = groups, sessionId = session?.id;
   rangePending = true;
   for (const g of targets) pendingDecisions.add(g);
@@ -548,23 +592,24 @@ async function selectThumbnail(group, event) {
   let recorded = false;
   try {
     const entries = [];
-    for (const g of targets) {
+    for (const [g, selected] of choices) {
       const sourceSHA = g.source ? await digest(await g.source.handle.getFile()) : null;
       entries.push([g.id, { decision: selected ? "keep" : "exclude", favorite: selected && Boolean(human[g.id]?.favorite), fingerprint: g.fingerprint, sourceSHA }]);
     }
-    if (groups !== context || session?.id !== sessionId || busy) return;
+    if (groups !== context || session?.id !== sessionId || targets.some(reviewLocked)) return false;
     decisionHistory.recordBatch(human, entries);
     recorded = true;
     await save();
     for (const g of targets) effortController?.decision(g.id);
     render();
-    message(`${selected ? "已选" : "已取消选择"} ${targets.length} 张 · U 撤销`);
+    message(`已更新 ${targets.length} 张 · U 撤销`);
+    return true;
   } catch (e) {
     if (recorded && groups === context) {
       decisionHistory.undo(human);
       render();
     }
-    message("无法保存连续选择：" + e.message);
+    message("无法保存选择：" + e.message);
   } finally {
     for (const g of targets) pendingDecisions.delete(g);
     rangePending = false;
@@ -597,7 +642,7 @@ function setSelectionControl(control, group) {
     `${selected ? "取消选择" : "选择"} ${group.path}`,
   );
   control.title = `${selected ? "取消选择" : "选择"} · Shift 连选`;
-  control.disabled = busy || pendingDecisions.has(group);
+  control.disabled = reviewLocked(group) || pendingDecisions.has(group);
   control.setAttribute("aria-busy", String(pendingDecisions.has(group)));
   const label = control.querySelector(".selection-label");
   if (label) label.textContent = selected ? "已选" : "选择";
@@ -608,8 +653,8 @@ function updateSelectionControls() {
     if (group) setSelectionControl(control, group);
   }
 }
-async function togglePhoto(group, restoreFocus = true) {
-  if (busy || pendingDecisions.has(group)) return;
+async function togglePhoto(group) {
+  if (reviewLocked(group) || pendingDecisions.has(group)) return;
   const context = groups;
   const focusOrigin = document.activeElement;
   const batchKey = [...document.querySelectorAll("#grid .card")].find(
@@ -619,16 +664,7 @@ async function togglePhoto(group, restoreFocus = true) {
   const focusFree = [document.body, $("compare"), focusOrigin].includes(
     document.activeElement,
   );
-  if (
-    !restoreFocus &&
-    context === groups &&
-    $("compare").open &&
-    compared[0] === group &&
-    focusOrigin === $("viewer-select") &&
-    focusFree
-  )
-    $("viewer-select").focus({ preventScroll: true });
-  if (restoreFocus && context === groups && !$("compare").open && focusFree) {
+  if (context === groups && !$("compare").open && focusFree) {
     const replacement = [
       ...document.querySelectorAll("#grid [data-photo-select]"),
     ].find((b) => b.dataset.photoSelect === group.id);
@@ -671,7 +707,8 @@ function makeBatchHeader(row) {
   toggle.dataset.batchKey = row.key;
   toggle.setAttribute("aria-expanded", "true");
   toggle.setAttribute("aria-label", "收起这组");
-  bar.append(label, toggle);
+  const compareGroup = button("同组对比", () => openBurst(row.group));
+  bar.append(label, compareGroup, toggle);
   return bar;
 }
 function reviewGeometry() {
@@ -714,10 +751,14 @@ function render(options = {}) {
   $("simple-result-guide").textContent =
     `已选 ${stats.include} 组，未选 ${stats.suppress} 组。所有原件始终保留。`;
   $("gallery-summary").textContent =
-    `${groups.length} 项 · 已选 ${stats.include} · 未选 ${stats.suppress}`;
+    `${root?.name ?? "图库"} · ${groups.length} 项`;
   const filter = $("filter").value;
-  for (const b of document.querySelectorAll("[data-gallery-filter]"))
-    b.setAttribute("aria-pressed", String(b.dataset.galleryFilter === filter));
+  const counts = { all: groups.length, shortlist: stats.include, suppress: stats.suppress };
+  for (const button of document.querySelectorAll("[data-gallery-filter]")) {
+    const key = button.dataset.galleryFilter;
+    button.setAttribute("aria-pressed", String(key === filter));
+    button.querySelector("span").textContent = counts[key];
+  }
   const visible = groups.filter((g) =>
     portraitScope
       ? portraitScope.has(g.id)
@@ -730,14 +771,21 @@ function render(options = {}) {
         (filter === "burst" &&
           batches.some((b) => b.length > 1 && b.some((x) => x.id === g.id))),
   );
+  $("empty-filter").hidden = busy || visible.length > 0 || !["shortlist", "suppress"].includes(filter);
+  $("empty-filter").textContent = filter === "shortlist" ? "还没有已选照片。" : "所有照片都已选入。";
   $("portrait-scope").hidden = !portraitScope;
   $("portrait-scope-text").textContent = portraitScope
     ? `正在查看这组全部 ${visible.length} 张；导出仍采用整个文件夹的推荐。点“保留 / 暂不导出”可改选。`
     : "";
   const rows =
-    !moreTools && !portraitScope
+    !analyzing && !moreTools && !portraitScope
       ? galleryRows(visible, batches, recommendations, state, expandedBatches)
       : visible.map((group) => ({ group }));
+  if (progressiveViewer && $("compare").open) {
+    const known = new Set(viewerOrder);
+    for (const group of visible)
+      if (group.analysis?.thumbnail && !known.has(group)) viewerOrder.push(group);
+  }
   const geometry = reviewGeometry();
   const layout = reviewLayout(rows, geometry);
   const gridTop = $("grid").getBoundingClientRect().top + scrollY;
@@ -1132,12 +1180,15 @@ $("copy").after(resumeButton);
 resumeButton.onclick = () => {
   if (busy) return;
   try {
-    plan = resumePlan(session.lastReport, groups);
+    addition = null;
+    const previous = resumePlan(session.lastReport, groups);
+    const scope = ["organized", "binary"].includes(previous.layout)
+      ? "全部照片" : previous.includeProtected ? "已选及受保护照片" : "仅已选";
     resumeRequested = true;
     $("confirm-text").textContent =
       "继续复制并校验上次输出 " +
       session.lastOutput.name +
-      "，已成功内容复核后跳过；不同内容冲突将停止，不覆盖。";
+      `（${scope} · ${previous.fileCount} 个文件 · ${fileSize(previous.bytes)}）。已成功的文件会重新校验。`;
     $("confirm").showModal();
   } catch (error) {
     message(error.message);
@@ -1152,10 +1203,13 @@ function renderPlan() {
   const organized = preview.layout === "binary";
   $("include-protected-label").hidden = true;
   $("organization-note").textContent = organized
-    ? "复制到新文件夹，原件保留。"
-    : "仅复制已选照片，原件保留。";
-  $("copy").textContent = organized ? "整理到此文件夹" : "复制已选照片";
+    ? "全部照片将按已选、未选分到两个文件夹，原件保留。"
+    : "仅复制已选照片及其配套文件，原件保留。";
+  $("copy").textContent = organized ? "整理到此文件夹" : reuseTarget ? "检查新增照片" : "复制已选照片";
+  $("add-to-output").hidden = !canAddToOutput() || !accepted;
+  $("add-to-output").disabled = busy || pendingDecisions.size > 0;
   $("copy").hidden = !moreTools && !target;
+  $("target-name").hidden = !moreTools && !target;
   if (!busy && accepted && !acceptanceMatches(accepted, preview, groups)) {
     accepted = null;
     if (root) void save();
@@ -1190,9 +1244,10 @@ function renderPlan() {
   exportAccept.textContent = moreTools ? "接受当前输出计划" : "确认当前选择";
   exportUndo.disabled = busy || !accepted;
   if (!plan) return;
-  $("plan").hidden = !moreTools && organized;
+  $("target").disabled = busy || !plan.fileCount;
+  $("plan").hidden = !moreTools;
   $("organization-preview").hidden = !organized;
-  $("organization-total").hidden = !organized;
+  $("organization-total").hidden = false;
   $("organization-preview").replaceChildren();
   if (organized) {
     for (const [decision, label] of [
@@ -1210,9 +1265,10 @@ function renderPlan() {
       item.append(count, name);
       $("organization-preview").append(item);
     }
-    $("organization-total").textContent =
-      `${plan.fileCount} 个文件 · ${(plan.bytes / 1024 / 1024).toFixed(1)} MB`;
   }
+  $("organization-total").textContent = plan.fileCount
+    ? `将复制 ${plan.groupCount} 组照片 · ${plan.fileCount} 个文件 · ${fileSize(plan.bytes)}`
+    : "还没有可复制的文件。返回照片，选择想保留的照片。";
   $("plan").textContent = moreTools
     ? plan.groupCount +
       " 照片组 / " +
@@ -1260,6 +1316,60 @@ const zooms = [];
 let compared = [],
   compareGeneration = 0;
 let viewerOrder = [];
+let progressiveViewer = false;
+let burstReview = null;
+function openBurst(group) {
+  if (busy || pendingDecisions.size) return;
+  const sets = batches.filter(batch => batch.length > 1 &&
+    batch.every(g => g.analysis?.thumbnail &&
+      ["exact", "burst", "same-image-version"].includes(recommendations[g.id]?.similarityKind)));
+  const index = sets.findIndex(batch => batch.includes(group));
+  if (index < 0) return;
+  burstReview = { sets, index };
+  showBurstGroup();
+}
+function showBurstGroup() {
+  const review = burstReview;
+  const members = review.sets[review.index];
+  review.reference = members.find(g => state(g) === "include") ?? members[0];
+  review.candidates = members.filter(g => g !== review.reference);
+  review.position = 0;
+  showBurstPair();
+}
+function showBurstPair() {
+  const { reference, candidates, position, index, sets } = burstReview;
+  $("burst-info").textContent = `第 ${index + 1} / ${sets.length} 组 · 候选 ${position + 1} / ${candidates.length}`;
+  $("burst-prev").disabled = position === 0;
+  $("burst-next").disabled = position === candidates.length - 1;
+  $("burst-done").textContent = index + 1 < sets.length ? "下一组" : "完成";
+  void compare([reference, candidates[position]]);
+}
+function browseBurst(delta) {
+  if (!burstReview || pendingDecisions.size) return;
+  const position = burstReview.position + delta;
+  if (position < 0 || position >= burstReview.candidates.length) return;
+  burstReview.position = position;
+  showBurstPair();
+}
+function nextBurst() {
+  if (!burstReview || pendingDecisions.size) return;
+  if (++burstReview.index < burstReview.sets.length) showBurstGroup();
+  else $("compare").close();
+}
+async function chooseBurst(keepBoth) {
+  const review = burstReview;
+  if (!review || pendingDecisions.size) return;
+  const saved = await applyGroupChoices([
+    [review.reference, keepBoth], [review.candidates[review.position], true],
+  ]);
+  if (saved && $("compare").open && burstReview === review) nextBurst();
+}
+$("viewer-burst").onclick = () => openBurst(compared[0]);
+$("burst-prev").onclick = () => browseBurst(-1);
+$("burst-next").onclick = () => browseBurst(1);
+$("burst-swap").onclick = () => void chooseBurst(false);
+$("burst-both").onclick = () => void chooseBurst(true);
+$("burst-done").onclick = nextBurst;
 function applyZoom() {
   for (const { zoom, img } of zooms) {
     img.style.transformOrigin = "0 0";
@@ -1268,25 +1378,33 @@ function applyZoom() {
 }
 async function compare(list) {
   $("viewer-feedback").textContent = "";
-  releaseComparison();
+  const pinned = burstReview && compared.length === 2 && compared[0] === list[0] ? zooms[0] : null;
+  releaseComparison(pinned?.img.src);
   $("zoom-one").disabled = true;
   const generation = ++compareGeneration;
   const comparisonSession = session?.id;
   compared = list;
   if (!$("compare").open) {
+    progressiveViewer = analyzing;
     viewerOrder = (
       reviewSnapshot?.rows.map((row) => row.group) ?? groups
     ).filter((g) => g.source && g.analysis?.thumbnail);
   }
+  $("burst-actions").hidden = !burstReview;
   $("viewer-actions").hidden = list.length !== 1;
   updateViewerActions();
-  zooms.length = 0;
-  $("compare-images").replaceChildren();
+  if (pinned) {
+    zooms.splice(1);
+    while (pinned.frame.nextSibling) pinned.frame.nextSibling.remove();
+  } else {
+    zooms.length = 0;
+    $("compare-images").replaceChildren();
+  }
   $("compare-images").className = list.length === 1 ? "single" : "";
   if (!$("compare").open) {
     $("compare").showModal();
   }
-  for (const g of list) {
+  for (const g of pinned ? list.slice(1) : list) {
     if (!g.source) continue;
     const frame = document.createElement("div");
     frame.className = "compare-frame";
@@ -1309,17 +1427,19 @@ async function compare(list) {
     // oversized image decode is limited to the existing 1600px preview contract.
     frame.append(img);
     const caption = document.createElement("p");
-    caption.textContent = g.path;
+    caption.textContent = burstReview
+      ? (g === burstReview.reference ? (state(g) === "include" ? "当前已选" : "参考照片") : "候选照片") + " · " + g.path
+      : g.path;
     frame.append(caption);
     $("compare-images").append(frame);
     const blob = g.analysis?.thumbnail;
     if (blob) img.src = url(blob);
-    const file = await g.source.handle.getFile();
-    const { decodeBitmap } = await import("./modules/photo-analysis-worker.js");
-    let bitmap,
+    let file, bitmap,
       width = 1600,
       height = 1000;
     try {
+      file = await g.source.handle.getFile();
+      const { decodeBitmap } = await import("./modules/photo-analysis-worker.js");
       bitmap = await decodeBitmap(file);
       width = bitmap.width;
       height = bitmap.height;
@@ -1338,6 +1458,7 @@ async function compare(list) {
     } finally {
       bitmap?.close();
     }
+    if (generation !== compareGeneration || !$("compare").open) break;
     const zoom = new ViewerZoom({ minZoom: 0.01, maxZoom: 64 });
     const rect = frame.getBoundingClientRect();
     zoom.setImage(rect.width, rect.height, width, height);
@@ -1378,43 +1499,48 @@ async function compare(list) {
 function updateViewerActions() {
   const g = compared[0];
   if (!g || compared.length !== 1) return;
+  $("viewer-burst").hidden = busy ||
+    !["exact", "burst", "same-image-version"].includes(recommendations[g.id]?.similarityKind) ||
+    !batches.some(batch => batch.length > 1 && batch.includes(g) && batch.every(item => item.analysis?.thumbnail));
   const index = viewerOrder.indexOf(g);
-  $("viewer-prev").disabled = busy || index <= 0;
-  $("viewer-next").disabled = busy || index >= viewerOrder.length - 1;
-  $("viewer-keep").disabled = busy || pendingDecisions.has(g);
-  $("viewer-exclude").disabled = busy || pendingDecisions.has(g);
-  setSelectionControl($("viewer-select"), g);
-  $("viewer-exclude").textContent = moreTools ? "暂不导出" : "不选";
+  $("viewer-prev").disabled = reviewLocked(g) || index <= 0;
+  $("viewer-next").disabled = reviewLocked(g) || index >= viewerOrder.length - 1;
+  $("viewer-keep").disabled = reviewLocked(g) || pendingDecisions.has(g);
+  $("viewer-exclude").disabled = reviewLocked(g) || pendingDecisions.has(g);
+
   const manual =
     human[g.id]?.favorite ||
     ["keep", "exclude", "review_later"].includes(human[g.id]?.decision);
-  $("viewer-decision").textContent = moreTools
-    ? {
-        include: "已选入导出",
-        suppress: "暂不导出，原件保留",
-      }[state(g)]
-    : manual ? "手动" : "自动";
+  const selected = state(g) === "include";
+  $("viewer-decision").dataset.groupId = g.id;
+  $("viewer-decision").dataset.selected = String(selected);
+  $("viewer-decision").textContent = `${manual ? "手动" : "自动"} · ${selected ? "已选" : "未选"}`;
 }
 function browseViewer(delta) {
   const g = viewerOrder[viewerOrder.indexOf(compared[0]) + delta];
-  if (!busy && g) void compare([g]);
+  if (g && !reviewLocked(g)) void compare([g]);
 }
-$("viewer-select").append(selectionIcon());
-const viewerSelectionLabel = document.createElement("span");
-viewerSelectionLabel.className = "selection-label";
-$("viewer-select").append(viewerSelectionLabel);
-$("viewer-select").onclick = () => {
-  if (compared[0]) void togglePhoto(compared[0], false);
-};
 $("viewer-prev").onclick = () => browseViewer(-1);
 $("viewer-next").onclick = () => browseViewer(1);
-$("viewer-keep").onclick = () => {
-  if (compared[0])
-    void decide(compared[0], "keep", human[compared[0].id]?.favorite ?? false);
-};
-$("viewer-exclude").onclick = () => {
-  if (compared[0]) void decide(compared[0], "exclude", false);
-};
+async function decideAndAdvance(decision, favorite = false) {
+  const group = compared[0];
+  if (reviewLocked(group) || !group || shortcutPending || pendingDecisions.size) return;
+  const generation = compareGeneration;
+  const next = viewerOrder[viewerOrder.indexOf(group) + 1];
+  shortcutPending = true;
+  try {
+    const saved = await decide(group, decision, favorite);
+    if (!saved || generation !== compareGeneration || !$("compare").open) return;
+    if (next) await compare([next]);
+    const result = favorite ? "已精选" : decision === "keep" ? "已保留" : "已不选";
+    $("viewer-feedback").textContent = result + (next ? " · 下一张" : " · 已到最后一张");
+  } finally {
+    shortcutPending = false;
+    updateViewerActions();
+  }
+}
+$("viewer-keep").onclick = () => void decideAndAdvance("keep", human[compared[0]?.id]?.favorite);
+$("viewer-exclude").onclick = () => void decideAndAdvance("exclude");
 $("gallery-back").onclick = () => show("results");
 for (const b of document.querySelectorAll("[data-gallery-filter]"))
   b.onclick = () => {
@@ -1431,6 +1557,8 @@ $("compare").addEventListener("close", () => {
   zooms.length = 0;
   const returning = compared[0]?.id;
   compared = [];
+  progressiveViewer = false;
+  burstReview = null;
   releaseComparison();
   render();
   if (returning) ensureReviewPhoto(returning)?.focus({ preventScroll: true });
@@ -1511,13 +1639,18 @@ document.addEventListener("keydown", (e) => {
   }
   if (e.key.toLowerCase() === "u") {
     e.preventDefault();
-    if (busy || pendingDecisions.size) return;
+    if ((busy && !analyzing) || pendingDecisions.size) return;
     if (decisionHistory.undo(human)) { void save(); render(); }
     return;
   }
-  if (!$("compare").open || busy) return;
+  if (!$("compare").open || reviewLocked(compared[0])) return;
   const key = e.key.toLowerCase(),
     g = compared[0];
+  if (burstReview && ["ArrowRight", "ArrowLeft"].includes(e.key)) {
+    e.preventDefault();
+    browseBurst(e.key === "ArrowRight" ? 1 : -1);
+    return;
+  }
   if (key === "f") {
     e.preventDefault();
     if (viewerFullscreen && document.fullscreenElement)
@@ -1533,18 +1666,7 @@ document.addEventListener("keydown", (e) => {
   }
   if (compared.length === 1 && g && ["1", "2", "x"].includes(key)) {
     e.preventDefault();
-    if (e.repeat || shortcutPending || pendingDecisions.size) return;
-    const context = groups;
-    const next = viewerOrder[viewerOrder.indexOf(g) + 1];
-    shortcutPending = true;
-    void (async () => {
-      try {
-        const saved = await decide(g, key === "x" ? "exclude" : "keep", key === "1");
-        if (!saved || groups !== context || !$("compare").open || compared[0] !== g) return;
-        if (next) await compare([next]);
-        $("viewer-feedback").textContent = `${key === "x" ? "已不选" : key === "1" ? "已精选" : "已保留"}${next ? " · 下一张" : " · 已到最后一张"}`;
-      } finally { shortcutPending = false; }
-    })();
+    if (!e.repeat) void decideAndAdvance(key === "x" ? "exclude" : "keep", key === "1");
     return;
   }
   if (
@@ -1620,7 +1742,7 @@ function currentPlan() {
   };
 }
 async function acceptCurrentPlan() {
-  if (busy || !root || !groups.length) return;
+  if (busy || pendingDecisions.size || !root || !groups.length) return;
   const previous = accepted;
   const candidate = currentPlan();
   accepted = acceptPlan(candidate, groups);
@@ -1632,7 +1754,7 @@ async function acceptCurrentPlan() {
     $("acceptance-status-export").focus({ preventScroll: true });
     message(
       !moreTools
-        ? "选择保存位置，确认后开始复制。"
+        ? ""
         : "已采纳 " +
             candidate.groupCount +
             " 组 / " +
@@ -1706,6 +1828,41 @@ $("download-csv").onclick = () => {
   renderPlan();
   download(reviewCSV(plan), "photo-culler-review.csv", "text/csv");
 };
+function canAddToOutput() {
+  return $("output-layout").value === "keepers" &&
+    session?.lastReport?.layout === "keepers" && session.lastReport.status === "completed" &&
+    !!session.lastOutput?.directory;
+}
+async function prepareAddition() {
+  renderPlan();
+  if (busy || !accepted || pendingDecisions.size || !canAddToOutput()) return;
+  const destination = session.lastOutput;
+  addition = null;
+  resumeRequested = false;
+  setBusy(true);
+  controller = new AbortController();
+  try {
+    await assertIndependent(root, destination.directory);
+    await permission(destination.directory);
+    message("正在核对上次输出中的已选文件…");
+    const delta = await additionalFiles(resumePlan(accepted.plan, groups), destination.directory, controller.signal);
+    if (!delta.fileCount) {
+      message("当前已选照片及配套文件都已导出，无需补复制。");
+      return;
+    }
+    addition = { delta, destination, signature: accepted.signature };
+    const existingGroups = accepted.plan.groupCount - delta.groupCount;
+    $("confirm-text").textContent = `已完整导出 ${existingGroups} 组，本次补复制 ${delta.groupCount} 组（${delta.fileCount} 个文件 · ${fileSize(delta.bytes)}）到 ${destination.name}。以前导出的照片保留。`;
+    message("");
+    $("confirm").showModal();
+  } catch (error) {
+    message("无法补复制：" + error.message);
+  } finally {
+    setBusy(false);
+    renderPlan();
+  }
+}
+$("add-to-output").onclick = prepareAddition;
 $("target").onclick = async () => {
   try {
     if (!root) throw new Error("请先导入源目录");
@@ -1714,11 +1871,14 @@ $("target").onclick = async () => {
       mode: "readwrite",
     });
     await assertIndependent(root, picked);
+    const previous = session?.lastOutput?.directory;
+    reuseTarget = !!(canAddToOutput() && ((await picked.isSameEntry(previous)) ||
+      (await picked.resolve(previous))?.length === 1));
     target = picked;
     output = null;
-    $("target-name").textContent = target.name + " / 新建整理文件夹";
+    $("target-name").textContent = reuseTarget ? session.lastOutput.name + " / 补复制" : target.name + " / 新建整理文件夹";
     renderPlan();
-    if (!moreTools && accepted && plan.layout === "binary")
+    if (!moreTools && accepted && plan.fileCount)
       $("copy").click();
   } catch (e) {
     message(
@@ -1731,13 +1891,15 @@ $("target").onclick = async () => {
 $("copy").onclick = () => {
   resumeRequested = false;
   renderPlan();
-  if (!accepted || busy || !target) return;
+  if (!accepted || busy || !target || pendingDecisions.size) return;
+  addition = null;
+  if (reuseTarget && canAddToOutput()) return void prepareAddition();
   $("confirm-text").textContent =
-    (plan.layout === "binary" ? "按已选、未选分组复制 " : "复制 ") +
+    (plan.layout === "binary" ? "按已选、未选分组复制 " : "仅复制已选照片及配套文件，共 ") +
     plan.fileCount +
     " 个文件（" +
-    (plan.bytes / 1024 / 1024).toFixed(1) +
-    " MB）到 " +
+    fileSize(plan.bytes) +
+    "）到 " +
     target.name +
     "，原件只读。输出冲突将中止，不覆盖。";
   $("confirm").showModal();
@@ -1746,15 +1908,20 @@ $("confirm-cancel").onclick = () => $("confirm").close();
 $("confirm-copy").onclick = async () => {
   $("confirm").close();
   if (!resumeRequested) renderPlan();
-  if (busy || (!target && !resumeRequested) || (!resumeRequested && !accepted))
+  if (busy || pendingDecisions.size || (!target && !resumeRequested && !addition) || (!resumeRequested && !accepted))
     return;
-  const execution = plan;
+  const supplement = addition;
+  addition = null;
+  if (supplement && (accepted?.signature !== supplement.signature || !canAddToOutput())) return;
+  let execution = supplement?.delta ?? plan;
+  let recordedOutput = false;
   setBusy(true);
   controller = new AbortController();
   try {
     await saveQueue;
-    if (resumeRequested) {
-      output = session.lastOutput;
+    if (resumeRequested || supplement) {
+      if (resumeRequested) execution = resumePlan(session.lastReport, groups);
+      output = supplement?.destination ?? session.lastOutput;
       await assertIndependent(root, output.directory);
       if (
         output.directory.requestPermission &&
@@ -1763,14 +1930,25 @@ $("confirm-copy").onclick = async () => {
       )
         throw new Error("输出目录权限被拒绝，保留原样。");
     } else output = await createOutput(root, target);
+    recordedOutput = true;
     session.lastOutput = output;
     session.lastReport = publicManifest({ ...execution, status: "copying" });
     await save();
+    const progress = $("copy-progress");
+    progress.max = execution.bytes || execution.fileCount || 1;
+    progress.value = 0;
+    progress.hidden = false;
     message("正在复制到 " + output.name);
-    await copyPlan(execution, output.directory, {
+    const copy = () => copyPlan(execution, output.directory, {
       signal: controller.signal,
-      onProgress: (n, total) => message("正在复制与校验 " + n + " / " + total),
+      onProgress: (n, total, bytes) => {
+        progress.value = execution.bytes ? bytes : n;
+        message(`正在复制与校验 ${n} / ${total} · ${fileSize(bytes)} / ${fileSize(execution.bytes)}`);
+      },
     });
+    if (execution.additionId) {
+      await navigator.locks.request("photo-culler-add-" + session.id, { signal: controller.signal }, copy);
+    } else await copy();
     plan = execution;
     session.lastReport = publicManifest(execution);
     await save();
@@ -1782,11 +1960,13 @@ $("confirm-copy").onclick = async () => {
         "。源目录未改变。",
     );
   } catch (e) {
-    plan = execution;
-    session.lastReport = publicManifest(execution);
-    try {
-      await save();
-    } catch {}
+    if (recordedOutput) {
+      plan = execution;
+      session.lastReport = publicManifest({ ...execution, status: "interrupted" });
+      try {
+        await save();
+      } catch {}
+    }
     message(
       "导出未完成：" +
         e.message +
@@ -1794,6 +1974,7 @@ $("confirm-copy").onclick = async () => {
     );
   } finally {
     resumeRequested = false;
+    $("copy-progress").hidden = true;
     setBusy(false);
     renderPlan();
   }

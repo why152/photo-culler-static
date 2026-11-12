@@ -15,7 +15,8 @@ self.onmessage = async ({ data }) => {
     }
     const metadata = await captureMetadata(file);
     let portraitInput = null;
-    const analysis = await analyzeFile(file, undefined, undefined, (canvas) => {
+    const preview = data.wantPreview ? thumbnail => self.postMessage({ id, preview: thumbnail }) : undefined;
+    const analysis = await analyzeFile(file, undefined, preview, (canvas) => {
       const start = performance.now();
       if (data.portrait) {
         const scale = Math.min(1, 1600 / Math.max(canvas.width, canvas.height));

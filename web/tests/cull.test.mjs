@@ -465,3 +465,26 @@ test("binary selection leaves uncertainty unchecked, copies companions to two fo
   const selectedOnly = exportPlan(groups, human, machine, true, { binary: true });
   assert.equal(selectedOnly.fileCount, 6); // Old includeProtected cannot select an unchecked group.
 });
+
+test("resume verifies files written after the last manifest checkpoint", async () => {
+  const output = outputDir();
+  const groups = ["a", "b"].map(id => {
+    const path = id + ".jpg";
+    const source = { path, handle: file(path), size: 3, lastModified: 1 };
+    return { ...g(id, 0, "0000"), source, members: [source] };
+  });
+  const plan = exportPlan(groups, {}, { a: {plan:"include"}, b: {plan:"include"} });
+  let checkpoint;
+  await copyPlan(plan, output, { onProgress(done) {
+    if (done === 1) checkpoint = output.dirs.get("Reports").files.get("manifest.json");
+  } });
+  const stale = JSON.parse(await checkpoint.text());
+  assert.ok(stale.records.every(record => record.status === "pending"));
+  const keepers = output.dirs.get("Keepers");
+  const writes = keepers.writes;
+  await copyPlan(resumePlan(stale, groups), output);
+  assert.equal(keepers.writes, writes);
+  keepers.files.set("b.jpg", new Blob(["bad"]));
+  await assert.rejects(copyPlan(resumePlan(stale, groups), output), /同名内容冲突/);
+  assert.equal(await keepers.files.get("b.jpg").text(), "bad");
+});

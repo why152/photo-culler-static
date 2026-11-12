@@ -216,23 +216,77 @@ export async function createOutput(source, target) {
     directory: await target.getDirectoryHandle(name, { create: true }),
   };
 }
+// Planning an addition only reads the previous output. A missing directory is
+// equivalent to a missing file; permission errors and type conflicts propagate.
+export async function additionalFiles(plan, output, signal) {
+  if (plan.layout !== "keepers") throw new Error("补复制仅适用于已选照片。");
+  const records = [];
+  for (const record of plan.records) {
+    checkAbort(signal);
+    let existing;
+    try {
+      let directory = output;
+      const parts = safeParts(record.destination);
+      const name = parts.pop();
+      for (const part of parts) directory = await directory.getDirectoryHandle(part);
+      existing = await directory.getFileHandle(name);
+    } catch (error) {
+      if (error.name !== "NotFoundError") throw error;
+      records.push({ ...record });
+      continue;
+    }
+    const file = await record.handle.getFile();
+    if (file.size !== record.size || file.lastModified !== record.lastModified)
+      throw new Error("来源已更改：" + record.source + "。请重新扫描。");
+    const sourceHash = await digest(file, signal);
+    if (record.sourceSHA && sourceHash !== record.sourceSHA)
+      throw new Error("来源内容已更改：" + record.source);
+    const prior = await existing.getFile();
+    if (prior.size !== file.size || await digest(prior, signal) !== sourceHash)
+      throw new Error("同名内容冲突，未覆盖：" + record.destination);
+  }
+  return {
+    ...plan,
+    additionId: crypto.randomUUID(),
+    records,
+    groupCount: new Set(records.map(r => r.groupId)).size,
+    fileCount: records.length,
+    bytes: records.reduce((sum, r) => sum + r.size, 0),
+  };
+}
+// Keep one small source buffer for both verification and writing.
+const COPY_CHUNK_BYTES = 8 * 1024 * 1024;
+async function bufferDigest(buffer) {
+  const bytes = new Uint8Array(await crypto.subtle.digest("SHA-256", buffer));
+  return Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+}
 export async function copyPlan(
   plan,
   output,
   { signal, onProgress = () => {} } = {},
 ) {
-  const reports = await output.getDirectoryHandle("Reports", { create: true });
+  let reports = await output.getDirectoryHandle("Reports", { create: true });
+  if (plan.additionId != null) {
+    if (!/^[a-f0-9-]{36}$/i.test(plan.additionId) || plan.layout !== "keepers")
+      throw new Error("无效的补复制记录");
+    reports = await reports.getDirectoryHandle("Addition_" + plan.additionId, { create: true });
+  }
   const save = () =>
     writeReport(
       reports,
       "manifest.json",
-      JSON.stringify(publicManifest(plan), null, 2),
+      JSON.stringify(publicManifest(plan)),
     );
   plan.status = "copying";
-  await save();
+  delete plan.error;
+  let activeRecord;
   try {
+    await save();
+    let lastCheckpoint = performance.now();
     let done = 0;
+    let verifiedBytes = 0;
     for (const record of plan.records) {
+      activeRecord = record;
       checkAbort(signal);
       // Revalidate current source at execution, including retries; never copy stale content.
       const file = await record.handle.getFile();
@@ -241,7 +295,9 @@ export async function copyPlan(
         file.lastModified !== record.lastModified
       )
         throw new Error("来源已更改：" + record.source + "。请重新扫描。");
-      const hash = await digest(file, signal);
+      const buffer = file.size <= COPY_CHUNK_BYTES ? await file.arrayBuffer() : null;
+      const hash = buffer ? await bufferDigest(buffer) : await digest(file, signal);
+      checkAbort(signal);
       if (record.sourceSHA && record.sourceSHA !== hash)
         throw new Error("来源内容已更改：" + record.source);
       record.sourceSHA = hash;
@@ -260,15 +316,15 @@ export async function copyPlan(
       } else {
         checkAbort(signal);
         record.status = "copying";
-        await save();
         const handle = await directory.getFileHandle(name, { create: true });
         const writable = await handle.createWritable();
         try {
-          for (let offset = 0; offset < file.size; offset += 1024 * 1024) {
-            checkAbort(signal);
-            await writable.write(
-              await file.slice(offset, offset + 1024 * 1024).arrayBuffer(),
-            );
+          if (buffer) await writable.write(buffer);
+          else {
+            for (let offset = 0; offset < file.size; offset += COPY_CHUNK_BYTES) {
+              checkAbort(signal);
+              await writable.write(file.slice(offset, offset + COPY_CHUNK_BYTES));
+            }
           }
           checkAbort(signal);
           await writable.close();
@@ -282,23 +338,29 @@ export async function copyPlan(
         record.status = "verified";
       }
       delete record.error;
-      await save();
-      onProgress(++done, plan.records.length);
+      verifiedBytes += record.size;
+      onProgress(++done, plan.records.length, verifiedBytes);
+      // The initial journal contains every path. Resume rechecks on-disk bytes
+      // even for pending records, so a crash between checkpoints is recoverable.
+      if (done < plan.records.length && (done % 32 === 0 || performance.now() - lastCheckpoint >= 2000)) {
+        await save();
+        lastCheckpoint = performance.now();
+      }
     }
-    plan.status = "completed";
-    await save();
+    activeRecord = null;
     await writeReport(reports, "review.csv", reviewCSV(plan));
     await writeReport(
       reports,
       "unprocessed.json",
       JSON.stringify(plan.unprocessed, null, 2),
     );
+    plan.status = "completed";
+    await save();
     return plan;
   } catch (error) {
     plan.status = "interrupted";
     plan.error = error.message;
-    const record = plan.records.find((r) => r.status !== "verified");
-    if (record) record.error = error.message;
+    if (activeRecord) activeRecord.error = error.message;
     try {
       await save();
     } catch {
@@ -316,11 +378,13 @@ export function resumePlan(report, groups) {
     !["organized", "binary", "keepers"].includes(report.layout)
   )
     throw new Error("不支持的整理方式");
+  const reportedGroups = new Map(report.groups?.map(group => [group.id, group]));
+  const currentGroups = new Map(groups.map(group => [group.id, group]));
   return {
     ...report,
     records: report.records.map((record) => {
       safeParts(record.source);
-      const groupReport = report.groups?.find((g) => g.id === record.groupId);
+      const groupReport = reportedGroups.get(record.groupId);
       if (report.layout === "binary" && !["include", "suppress"].includes(groupReport?.decision))
         throw new Error("无效的照片选择状态");
       const folder =
@@ -333,10 +397,9 @@ export function resumePlan(report, groups) {
           record.decision !== groupReport?.decision)
       )
         throw new Error("导出记录路径无效");
-      const group = groups.find(
-        (g) => g.id === record.groupId && g.fingerprint === record.fingerprint,
-      );
-      const member = group?.members.find((m) => m.path === record.source);
+      const group = currentGroups.get(record.groupId);
+      const member = group?.fingerprint === record.fingerprint &&
+        group?.members.find((m) => m.path === record.source);
       if (!member)
         throw new Error("来源清单已改变，请重新生成计划：" + record.source);
       return { ...record, handle: member.handle };

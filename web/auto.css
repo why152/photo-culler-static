@@ -354,6 +354,7 @@ body[data-tools="advanced"] .simple-card-status {
   gap: 8px;
   align-items: center;
 }
+#gallery-actions #choose { background: transparent; border-color: #494c55; color: #d5d5da; }
 #gallery-actions #tools-toggle {
   float: none;
   margin: 0;
@@ -681,22 +682,13 @@ body[data-tools="simple"] .card .batch-toggle {
 .batch-bar .batch-toggle::before {
   content: "⌃";
 }
-#viewer-select {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  color: #c7c7cc;
-  background: #242426;
-}
-#viewer-select[aria-pressed="true"] {
-  color: #fff;
-  background: #0a84ff;
-  border-color: #0a84ff;
-}
-#viewer-select[aria-pressed="false"] svg {
-  visibility: visible;
-  opacity: 0.35;
-}
+#viewer-actions { justify-content: center; }
+#viewer-actions button { min-height: 44px; }
+#viewer-keep { background: #0a67c8; border-color: transparent; color: white; }
+#viewer-decision { font-size: 13px; color: #b8b8c1; }
+#copy-progress { display: block; width: 100%; margin: 16px 0; accent-color: #0a84ff; }
+.output-scope { display: flex; align-items: center; gap: 16px; margin: 24px 0 12px; }
+#empty-filter { padding: 32px 0; color: #b8b8c1; text-align: center; }
 body[data-tools="simple"] #global {
   border: 0;
   padding-left: 0;
@@ -707,17 +699,28 @@ body[data-tools="simple"] .toolbar {
 }
 body[data-tools="simple"] #gallery-filters {
   order: -1;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 12px;
+  background: #27272a;
+  max-width: 100%;
 }
 body[data-tools="simple"] #gallery-filters button {
   border: 0;
   background: transparent;
-  color: #96969f;
+  color: #b9b9c0;
+  padding: 7px 10px;
+  min-height: 44px;
+  font-size: 14px;
 }
+#gallery-filters span { font-variant-numeric: tabular-nums; font-size: .85em; }
 body[data-tools="simple"] #gallery-filters button[aria-pressed="true"] {
   color: #f5f5f7;
   background: #ffffff12;
 }
 body[data-tools="simple"] #gallery-summary {
+  font-size: 18px;
+  font-weight: 600;
   margin-bottom: 12px;
 }
 @media (max-width: 700px) {
@@ -748,7 +751,8 @@ body[data-tools="simple"] #gallery-summary {
   font-weight: 500;
 }
 #organization-total {
-  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  font-size: 16px;
   margin-bottom: 24px;
 }
 body[data-tools="simple"] .batch-bar {
@@ -829,3 +833,9 @@ body[data-tools="simple"] #review-toolbar .toolbar {
 .recommendation-quantity output { min-width: 2em; color: #e5e5ea; }
 #viewer-shortcuts { flex-basis: 100%; margin: 2px 0; color: #a1a1aa; font-size: 13px; text-align: center; }
 #viewer-feedback { color: #a1a1aa; font-size: 13px; }
+
+#burst-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px; margin-top: 14px; }
+#burst-info { font-size: 14px; color: #c7c7cc; font-variant-numeric: tabular-nums; }
+#burst-swap { background: #0a67c8; color: white; }
+.batch-bar > span { margin-right: auto; }
+.batch-bar > button { margin-left: 8px; }

@@ -443,7 +443,9 @@ try {
       detail: JSON.parse(document.querySelector("#unprocessed").textContent),
     }));
     report.defaultPlan = report.plan;
-    await expect(page.locator("#output-layout")).toHaveValue("binary");
+    await expect(page.locator("#output-layout")).toHaveValue("keepers");
+    await page.locator("#output-layout").selectOption("binary");
+    await page.getByRole("button", {name:"确认当前选择"}).click();
     report.organizedAllGroups = true;
     // Cancel once before writing: the target must remain entirely empty.
     await page.locator("#target").click();
