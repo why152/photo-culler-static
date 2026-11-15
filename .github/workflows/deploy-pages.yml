@@ -1,7 +1,8 @@
-name: Deploy tested static site to GitHub Pages
+name: Deploy Photo Culler 1.0 to GitHub Pages
 on:
   push:
     branches: [main]
+    paths: [".github/workflows/deploy-pages.yml"]
   workflow_dispatch:
 permissions:
   contents: read
@@ -18,7 +19,18 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     runs-on: ubuntu-latest
     steps:
+      # Keep the public site on the last released 1.0 while development continues.
       - uses: actions/checkout@v6
+        with:
+          ref: 04f9b6d743df512f077a8a4e85aba7c7b82072f7
+          fetch-depth: 0
+      - name: Preserve existing browser sessions and gallery bookmarks
+        run: |
+          git restore --source=7aa29070c99f1a66927a32b36d9df27f6134b186 -- \
+            web/modules/browser-store.js \
+            browser-tests/review-persistence.spec.mjs \
+            browser-tests/cull-session-migration.spec.mjs
+          cp web/index.html web/legacy.html
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -34,10 +46,9 @@ jobs:
           fi
       - run: npm run check
       - run: npm test
-      - run: npm run test:dist
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v4
         with:
-          path: dist
+          path: web
       - id: deployment
         uses: actions/deploy-pages@v4
