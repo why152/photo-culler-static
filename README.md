@@ -1,3 +1,7 @@
+## Mac 本地选片原型
+
+在 macOS 14 或更新版本、安装 Xcode Command Line Tools 后，运行 `./macos/build.sh`，然后双击 `output/照片筛选.app`。拖入照片文件夹或按 ⌘O 打开。↑ ↓ 浏览各组，← → 比较组内照片。双击大图放大，拖动查看细节，组内切换保持相同倍率和位置。「只留这张」替换本组选择，「也留这张」追加保留。选择保存在用户目录的 `Library/Application Support/PhotoCullerNative/`。原型目前用于选片和比较，整理导出仍待实现。
+
 # Photo Culler 2.0 Beta
 
 纯网页、本地处理的个人照片筛选工具。选文件夹后自动分析，不上传照片；原件保持不变。[1.0 图库和历史恢复](web/legacy.html)仍保留。
